@@ -17,11 +17,20 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    /** Portal host for the composer menu; the plain menu is the fallback. */
+    let ReactDOM = null;
+    try {
+      ReactDOM = require('react-dom');
+    } catch {
+      ReactDOM = null;
+    }
 
     const NS = 'git-graph';
     const TAB_ID = 'dsh-git-graph';
     const TAB_KIND = 'git-graph';
     const STATE_URL = '/dsh-git-graph/state';
+    const SWITCH_URL = '/dsh-git-graph/switch';
+    const BRANCH_POLL_MS = 30000;
     const POLL_MS = 8000;
     const REQUEST_TIMEOUT_MS = 7000;
     const COMMIT_LIMIT = 120;
@@ -88,6 +97,13 @@ window.__ModuleLoader__.load({
       'time.week': '{count} 周前',
       'time.month': '{count} 个月前',
       'time.year': '{count} 年前',
+      'branch.control': '当前分支 {branch}，点击切换分支',
+      'branch.menu': '切换分支',
+      'branch.count': '{count} 个分支',
+      'branch.switching': '正在切换分支…',
+      'branch.failed': '切换失败：{message}',
+      'branch.openGraph': '在 Git 图谱中查看',
+      'branch.detached': '游离 HEAD',
     };
 
     const EN = {
@@ -143,12 +159,21 @@ window.__ModuleLoader__.load({
       'time.week': '{count}w ago',
       'time.month': '{count}mo ago',
       'time.year': '{count}y ago',
+      'branch.control': 'Current branch {branch}. Click to switch branches.',
+      'branch.menu': 'Switch branch',
+      'branch.count': '{count} branches',
+      'branch.switching': 'Switching branch…',
+      'branch.failed': 'Switch failed: {message}',
+      'branch.openGraph': 'Open in Git graph',
+      'branch.detached': 'Detached HEAD',
     };
 
     /** @type {((key: string) => string) | null} */
     let translate = null;
     /** @type {any} */
     let localeService = null;
+    /** @type {any} */
+    let sidebarRightService = null;
 
     function tr(key, params) {
       let template;
@@ -576,6 +601,318 @@ window.__ModuleLoader__.load({
             h('span', null, copied ? tr('commit.detail.copied') : tr('commit.detail.copy')),
           ),
         ),
+      );
+    }
+
+    // ─── Composer branch switcher ───────────────────────────────────────────
+
+    function BranchControl(props) {
+      const sessionId = props && props.sessionId;
+      const useSessions = props && props.useSessions;
+      const cwd = typeof useSessions === 'function'
+        ? useSessions((sessions) => (sessions && sessions.byId ? sessions.byId[sessionId] && sessions.byId[sessionId].cwd : undefined))
+        : undefined;
+
+      const [refs, setRefs] = React.useState(null);
+      const [open, setOpen] = React.useState(false);
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState(null);
+      const [rect, setRect] = React.useState(null);
+      const [activeIndex, setActiveIndex] = React.useState(0);
+      const buttonRef = React.useRef(null);
+      const menuRef = React.useRef(null);
+      const itemRefs = React.useRef([]);
+      const mounted = React.useRef(true);
+
+      React.useEffect(() => {
+        mounted.current = true;
+        return () => {
+          mounted.current = false;
+        };
+      }, []);
+
+      const loadRefs = React.useCallback(async (signal) => {
+        if (!sessionId && !cwd) {
+          if (mounted.current) setRefs(null);
+          return;
+        }
+        const params = new URLSearchParams();
+        if (sessionId) params.set('session', sessionId);
+        if (cwd) params.set('cwd', cwd);
+        params.set('limit', '1');
+        try {
+          const response = await fetch(`${STATE_URL}?${params.toString()}`, {
+            headers: { accept: 'application/json' },
+            cache: 'no-store',
+            signal,
+          });
+          const body = await response.json().catch(() => null);
+          if (!mounted.current) return;
+          if (!body || body.ok !== true) {
+            setRefs(null);
+            return;
+          }
+          setRefs({
+            repo: body.repo || null,
+            branches: Array.isArray(body.branches) ? body.branches : [],
+          });
+        } catch {
+          /* transient read failure: keep the last known branches */
+        }
+      }, [sessionId, cwd]);
+
+      React.useEffect(() => {
+        let disposed = false;
+        let timer = null;
+        let controller = null;
+        const schedule = () => {
+          timer = setTimeout(tick, BRANCH_POLL_MS);
+        };
+        const tick = async () => {
+          if (disposed) return;
+          const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+          if (!hidden) {
+            controller = new AbortController();
+            await loadRefs(controller.signal);
+          }
+          if (!disposed) schedule();
+        };
+        tick();
+        const onFocus = () => {
+          if (!disposed) loadRefs(null).catch(() => {});
+        };
+        if (typeof window !== 'undefined') window.addEventListener('focus', onFocus);
+        return () => {
+          disposed = true;
+          if (timer) clearTimeout(timer);
+          if (controller) controller.abort();
+          if (typeof window !== 'undefined') window.removeEventListener('focus', onFocus);
+        };
+      }, [loadRefs]);
+
+      const repo = refs ? refs.repo : null;
+      const branches = refs && Array.isArray(refs.branches) ? refs.branches : [];
+      const currentBranch = repo && !repo.detached && typeof repo.branch === 'string' ? repo.branch : null;
+      const headShort = repo && typeof repo.headShort === 'string' ? repo.headShort : '';
+      const label = currentBranch || (headShort ? `${tr('branch.detached')} ${headShort}` : '');
+      const visible = Boolean(repo && branches.length > 1 && label);
+
+      const placeMenu = React.useCallback(() => {
+        const el = buttonRef.current;
+        if (!el || typeof window === 'undefined') return;
+        const box = el.getBoundingClientRect();
+        const width = Math.max(220, Math.min(300, Math.round(box.width + 130)));
+        const left = Math.min(Math.max(8, Math.round(box.left)), Math.max(8, window.innerWidth - width - 8));
+        const maxHeight = Math.max(140, Math.min(320, Math.round(box.top - 16)));
+        setRect({ left, width, maxHeight, bottom: Math.max(8, Math.round(window.innerHeight - box.top + 6)) });
+      }, []);
+
+      React.useEffect(() => {
+        if (!open) return undefined;
+        placeMenu();
+        const onScroll = () => placeMenu();
+        const onResize = () => placeMenu();
+        if (typeof window !== 'undefined') {
+          window.addEventListener('scroll', onScroll, true);
+          window.addEventListener('resize', onResize);
+        }
+        const onPointerDown = (event) => {
+          const target = event.target;
+          if (menuRef.current && menuRef.current.contains(target)) return;
+          if (buttonRef.current && buttonRef.current.contains(target)) return;
+          setOpen(false);
+        };
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') setOpen(false);
+        };
+        if (typeof document !== 'undefined') {
+          document.addEventListener('mousedown', onPointerDown, true);
+          document.addEventListener('keydown', onKeyDown, true);
+        }
+        return () => {
+          if (typeof window !== 'undefined') {
+            window.removeEventListener('scroll', onScroll, true);
+            window.removeEventListener('resize', onResize);
+          }
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('mousedown', onPointerDown, true);
+            document.removeEventListener('keydown', onKeyDown, true);
+          }
+        };
+      }, [open, placeMenu]);
+
+      React.useEffect(() => {
+        if (!open) return undefined;
+        const index = Math.max(0, branches.findIndex((item) => item && item.current === true));
+        setActiveIndex(index);
+        const timer = setTimeout(() => {
+          const el = itemRefs.current[index];
+          if (el && typeof el.focus === 'function') el.focus();
+        }, 0);
+        return () => clearTimeout(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [open]);
+
+      const switchTo = React.useCallback(
+        (branchName) => {
+          if (!branchName || busy) return;
+          if (branchName === currentBranch) {
+            setOpen(false);
+            return;
+          }
+          setBusy(true);
+          setError(null);
+          fetch(SWITCH_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ session: sessionId, cwd, branch: branchName }),
+          })
+            .then(async (response) => {
+              const body = await response.json().catch(() => null);
+              if (!body || body.ok !== true) {
+                const message = body && body.error && body.error.message ? body.error.message : `HTTP ${response.status}`;
+                throw new Error(message);
+              }
+              if (!mounted.current) return;
+              setBusy(false);
+              setOpen(false);
+              setError(null);
+              return loadRefs(null);
+            })
+            .catch((failure) => {
+              if (!mounted.current) return;
+              setBusy(false);
+              setError(messageOf(failure));
+            });
+        },
+        [busy, currentBranch, sessionId, cwd, loadRefs],
+      );
+
+      const toggleMenu = () => {
+        if (busy) return;
+        setOpen((value) => !value);
+        setError(null);
+        if (!open) loadRefs(null).catch(() => {});
+      };
+
+      const openGraph = () => {
+        setOpen(false);
+        try {
+          if (sidebarRightService) sidebarRightService.openTab(TAB_KIND);
+        } catch {
+          /* no on-screen session surface: nothing to open */
+        }
+      };
+
+      const onMenuKeyDown = (event) => {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const delta = event.key === 'ArrowDown' ? 1 : -1;
+          const next = Math.min(branches.length - 1, Math.max(0, activeIndex + delta));
+          setActiveIndex(next);
+          const el = itemRefs.current[next];
+          if (el && typeof el.focus === 'function') el.focus();
+        } else if (event.key === 'Enter') {
+          event.preventDefault();
+          const item = branches[activeIndex];
+          if (item) switchTo(item.name);
+        }
+      };
+
+      if (!visible) return null;
+
+      const chevron = h(
+        'svg',
+        { viewBox: '0 0 12 12', width: 10, height: 10, 'aria-hidden': true, focusable: false, className: 'ggb-caret' },
+        h('path', {
+          d: 'M3 4.5 6 7.5 9 4.5',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': 1.5,
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        }),
+      );
+
+      const control = h(
+        'button',
+        {
+          ref: buttonRef,
+          type: 'button',
+          className: `ggb-btn${busy ? ' is-busy' : ''}`,
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open ? 'true' : 'false',
+          'aria-label': tr('branch.control', { branch: label }),
+          title: tr('branch.control', { branch: label }),
+          onClick: toggleMenu,
+        },
+        gitMark(14),
+        h('span', { className: 'ggb-name' }, label),
+        chevron,
+      );
+
+      const menuContent = open
+        ? h(
+            'div',
+            {
+              ref: menuRef,
+              className: 'ggb-menu',
+              role: 'listbox',
+              'aria-label': tr('branch.menu'),
+              style: rect
+                ? { position: 'fixed', left: rect.left, bottom: rect.bottom, width: rect.width, maxHeight: rect.maxHeight }
+                : { position: 'fixed', left: 8, bottom: 8, width: 260 },
+              onKeyDown: onMenuKeyDown,
+            },
+            h(
+              'div',
+              { className: 'ggb-menu-head' },
+              h('span', null, tr('branch.menu')),
+              h('span', { className: 'ggb-menu-count' }, tr('branch.count', { count: branches.length })),
+            ),
+            error ? h('div', { className: 'ggb-error', role: 'alert' }, tr('branch.failed', { message: error })) : null,
+            h(
+              'div',
+              { className: 'ggb-list' },
+              branches.map((item, index) =>
+                h(
+                  'button',
+                  {
+                    key: item.name,
+                    ref: (el) => {
+                      itemRefs.current[index] = el;
+                    },
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': item.name === currentBranch ? 'true' : 'false',
+                    className: `ggb-item${item.name === currentBranch ? ' is-current' : ''}`,
+                    tabIndex: -1,
+                    disabled: busy,
+                    title: item.name,
+                    onClick: () => switchTo(item.name),
+                  },
+                  h('span', { className: 'ggb-check', 'aria-hidden': true }, item.name === currentBranch ? '✓' : ''),
+                  h('span', { className: 'ggb-item-name' }, item.name),
+                  item.short ? h('span', { className: 'ggb-item-sha' }, item.short) : null,
+                ),
+              ),
+            ),
+            busy ? h('div', { className: 'ggb-busy' }, tr('branch.switching')) : null,
+            h(
+              'div',
+              { className: 'ggb-menu-foot' },
+              h('button', { type: 'button', className: 'ggb-link', onClick: openGraph }, tr('branch.openGraph')),
+            ),
+          )
+        : null;
+
+      const canPortal = typeof document !== 'undefined' && document.body && ReactDOM && typeof ReactDOM.createPortal === 'function';
+      return h(
+        React.Fragment,
+        null,
+        h('style', { key: 'ggb-style' }, COMPOSER_CSS),
+        control,
+        menuContent ? (canPortal ? ReactDOM.createPortal(menuContent, document.body) : menuContent) : null,
       );
     }
 
@@ -1209,6 +1546,122 @@ window.__ModuleLoader__.load({
 }
 `;
 
+    const COMPOSER_CSS = `
+.ggb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 190px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ggb-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.ggb-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.ggb-btn > svg { flex: none; }
+.ggb-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ${MONO};
+}
+.ggb-btn.is-busy .ggb-caret { animation: ggb-spin 900ms linear infinite; }
+.ggb-menu {
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-overlay);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  box-shadow: 0 12px 32px -12px color-mix(in srgb, var(--dsw-alias-label-inverted, #000) 45%, transparent);
+}
+.ggb-menu-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 8px 10px 6px;
+  border-bottom: .5px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+.ggb-menu-count { font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-quaternary); }
+.ggb-list { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 4px; }
+.ggb-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ggb-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ggb-item:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.ggb-item.is-current { color: var(--dsw-alias-brand-primary); }
+.ggb-item:disabled { cursor: progress; opacity: .6; }
+.ggb-check { flex: none; width: 11px; text-align: center; font-size: 11px; color: var(--dsw-alias-brand-primary); }
+.ggb-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ${MONO};
+  font-size: 11.5px;
+}
+.ggb-item-sha { flex: none; font-family: ${MONO}; font-size: 10px; color: var(--dsw-alias-label-quaternary); }
+.ggb-error {
+  flex: none;
+  margin: 6px 8px 0;
+  padding: 5px 7px;
+  border: 1px solid var(--dsw-alias-state-error-primary);
+  border-radius: 6px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.ggb-busy { flex: none; padding: 5px 10px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.ggb-menu-foot { flex: none; border-top: .5px solid var(--dsw-alias-border-l1); padding: 4px; }
+.ggb-link {
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.ggb-link:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.ggb-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+@keyframes ggb-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .ggb-btn.is-busy .ggb-caret { animation: none; }
+}
+`;
+
     // ─── Registration ────────────────────────────────────────────────────────
 
     function GitMarkIcon(props) {
@@ -1255,6 +1708,16 @@ window.__ModuleLoader__.load({
           inner.effect(() => inner.sidebarRightTabs.register(definition()), 'git-graph: tab type');
         });
 
+        ctx.inject(['sidebarRight'], (inner) => {
+          sidebarRightService = inner.sidebarRight;
+          inner.effect(
+            () => () => {
+              sidebarRightService = null;
+            },
+            'git-graph: sidebar service',
+          );
+        });
+
         ctx.inject(['slots'], (inner) => {
           inner.effect(
             () =>
@@ -1262,6 +1725,16 @@ window.__ModuleLoader__.load({
                 inner.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS }, GitGraphBody),
               ),
             'git-graph: tab body',
+          );
+          inner.effect(
+            () =>
+              inner.slots.inject('conversation.input.left', () =>
+                inner.slots.register(
+                  { name: 'conversation.input.left', id: 'git-branch', order: 20, locale: NS },
+                  BranchControl,
+                ),
+              ),
+            'git-graph: composer branch control',
           );
         });
       },

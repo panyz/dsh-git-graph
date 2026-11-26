@@ -1,3 +1,5 @@
 - insert:
     - id: git-graph
       name: 'dsh-git-graph'
+    - id: git-graph-actions
+      name: 'dsh-git-graph/actions'

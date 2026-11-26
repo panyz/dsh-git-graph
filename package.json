@@ -1,7 +1,7 @@
 {
   "name": "dsh-git-graph",
-  "version": "0.1.0",
-  "description": "DSH right-sidebar git graph: commit graph, branches, and working-tree changes of the current workspace.",
+  "version": "0.2.0",
+  "description": "DSH right-sidebar git graph plus a composer branch switcher: commit graph, branches, and working-tree changes of the current workspace.",
   "license": "MIT",
   "author": "Joe Pan",
   "keywords": [
@@ -9,6 +9,7 @@
     "deepseek-harness",
     "git",
     "git-graph",
+    "git-branch",
     "sidebar",
     "plugin"
   ],
@@ -25,10 +26,12 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./actions": "./actions.js"
   },
   "files": [
     "index.js",
+    "actions.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
