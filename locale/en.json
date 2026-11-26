@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Git graph",
-    "description": "Shows the commit graph, branches, and working-tree changes of the current workspace."
+    "description": "Shows the commit graph, branches, and working-tree changes of the current workspace, and switches local branches from the composer."
   }
 }
